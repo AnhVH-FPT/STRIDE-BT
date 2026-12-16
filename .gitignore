@@ -1,0 +1,18 @@
+# Images are not redistributed (see README, section Data)
+data/raw/*
+!data/raw/.gitkeep
+data/processed/*
+!data/processed/.gitkeep
+
+# Everything the scripts produce
+outputs/
+outputs_quicktest/
+
+# Internal work notes
+HANDOFF.md
+
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
