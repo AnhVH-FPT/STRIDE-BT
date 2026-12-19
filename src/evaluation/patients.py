@@ -43,7 +43,7 @@ class Density:
         a = self.pca.transform(features)
         ridge = 1e-3 * a.var(0).mean() * np.eye(dim)
         self.parts = []
-        for c in range(3):
+        for c in np.unique(y):                       # the classes present (two in the unseen-class experiment)
             S = np.cov(a[y == c].T) + ridge
             self.parts.append((a[y == c].mean(0), np.linalg.inv(S), np.linalg.slogdet(S)[1], np.log(np.mean(y == c))))
 
@@ -127,4 +127,4 @@ def root_split_table(seeds=(0, 1, 2)) -> pd.DataFrame:
             members.append(log_probs(z["logits"][test], T))
             dens.append(run_density("root", k, s, ("val", "cal"))(z["features"][test].astype(np.float64)))
         parts.append(build(meta.loc[test, ["pid", "pid_root", "label", "fold"]], members, dens))
-    return pd.concat(parts, ignore_index=True)
+    return pd.concat(parts).sort_values("pid").reset_index(drop=True)          # same row order as patient_table

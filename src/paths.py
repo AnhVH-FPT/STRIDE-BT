@@ -20,6 +20,11 @@ RESULTS = OUTPUTS / "results"                       # tables and summaries of th
 FIGURES = OUTPUTS / "figures"
 
 
+def slices_file(size: int = 256) -> Path:
+    """Preprocessed slices at another input size (only the model selection uses 384)."""
+    return SLICES if size == 256 else SLICES.with_name(f"slices_{size}.npz")
+
+
 def run_dir(split: str, fold: int, seed: int) -> Path:
     """Folder of one training run: model.pt, result.json and predictions.npz."""
     return RUNS / split / f"fold{fold}_seed{seed}"

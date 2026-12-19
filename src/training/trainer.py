@@ -20,6 +20,7 @@ import time
 import numpy as np
 import torch
 import torch.nn.functional as F
+from sklearn.metrics import f1_score
 
 from src.config import RECIPE
 from src.data.augment import augment
@@ -70,20 +71,30 @@ def is_done(split: str, fold: int, seed: int) -> bool:
     return (run_dir(split, fold, seed) / "result.json").exists()
 
 
-def train(data: SliceData, fold: int, seed: int, recipe: dict = RECIPE) -> dict:
+def train(data: SliceData, fold: int, seed: int, recipe: dict = RECIPE, roles=None) -> dict:
+    """Optional recipe keys (defaults = the recipe of the study, src/config.py): backbone ("resnet50"), augment
+    ("strong" | "base"), mixup (alpha of the Beta distribution, 0 = off), ema_decay (0 = no weight averaging),
+    select ("last" = final weights | "best" = early stopping on the val macro-F1 with patience `patience`, 10).
+    roles: None = predictions for every slice (all steps of the study); otherwise only for the slices with these roles
+    (the model selection uses ("val", "cal"): it never computes test predictions)."""
     out, R, name = run_dir(data.split, fold, seed), recipe, f"{data.split} fold {fold} seed {seed}"
     out.mkdir(parents=True, exist_ok=True)
     set_seed(seed)
     idx = {r: data.indices(fold, r) for r in ("train", "val", "cal", "test")}
-    model = Classifier(dropout=R["dropout"]).cuda().to(memory_format=torch.channels_last)
+    use_ema, level, mix = R.get("ema_decay", 0) > 0, R.get("augment", "strong"), R.get("mixup", 0.0)
+    best_mode, patience = R.get("select", "last") == "best", R.get("patience", 10)
+    model = Classifier(n_classes=getattr(data, "n_classes", 3), dropout=R["dropout"], name=R.get("backbone", "resnet50"))
+    model = model.cuda().to(memory_format=torch.channels_last)
     ema = copy.deepcopy(model).eval().requires_grad_(False)
     groups = [{"params": [p for p in model.parameters() if p.ndim > 1], "weight_decay": R["weight_decay"]},
               {"params": [p for p in model.parameters() if p.ndim <= 1], "weight_decay": 0.0}]
     opt = torch.optim.AdamW(groups, lr=R["lr"])
     sampler = BalancedSampler(idx["train"], data.labels, data.pid, seed)
+    mix_rng = np.random.default_rng([20261207, fold, seed]) if mix > 0 else None
     steps = sampler.steps(R["batch_size"])
     sched = torch.optim.lr_scheduler.LambdaLR(opt, _schedule(R["warmup_epochs"] * steps, R["epochs"] * steps))
     first, history, ckpt = 1, [], out / "checkpoint.pt"
+    best = {"f1": -1.0, "loss": np.inf, "epoch": 0, "wait": 0}
     if ckpt.exists():
         c = torch.load(ckpt, map_location="cpu", weights_only=False)       # written by this script
         if c["recipe"] != R:
@@ -91,39 +102,74 @@ def train(data: SliceData, fold: int, seed: int, recipe: dict = RECIPE) -> dict:
         for obj, key in ((model, "model"), (ema, "ema"), (opt, "optimizer"), (sched, "scheduler")):
             obj.load_state_dict(c[key])
         sampler.rng.bit_generator.state, first, history = c["sampler"], c["epoch"] + 1, c["history"]
+        if mix_rng is not None:
+            mix_rng.bit_generator.state = c["mixup"]
+        best = c.get("best", best)
         _set_rng_state(c["rng"])
         print(f"    {name}: continues after epoch {c['epoch']}", flush=True)
 
     t0 = time.time()
     for ep in range(first, R["epochs"] + 1):
+        if best_mode and best["wait"] >= patience:
+            break
         model.train()
         total = n = 0
         for i, b in enumerate(sampler.epoch(R["batch_size"])):
             x, y = data.batch(b)
-            x = augment(x)
+            x = augment(x, level)
+            if mix_rng is not None:
+                lam = float(mix_rng.beta(mix, mix))
+                perm = torch.as_tensor(mix_rng.permutation(len(b)), device=data.device)
+                x, y2 = lam * x + (1 - lam) * x[perm], y[perm]
             with torch.autocast("cuda", dtype=torch.bfloat16):
                 logits = model(x.contiguous(memory_format=torch.channels_last))
             loss = F.cross_entropy(logits.float(), y, label_smoothing=R["label_smoothing"])
+            if mix_rng is not None:
+                loss = lam * loss + (1 - lam) * F.cross_entropy(logits.float(), y2, label_smoothing=R["label_smoothing"])
             opt.zero_grad(set_to_none=True)
             loss.backward()
             opt.step()
             sched.step()
             t = (ep - 1) * steps + i
-            _update_ema(ema, model, min(R["ema_decay"], (1 + t) / (10 + t)))
+            if use_ema:
+                _update_ema(ema, model, min(R["ema_decay"], (1 + t) / (10 + t)))
             total, n = total + loss.item() * len(b), n + len(b)
-        lg = predict(ema, data.image[torch.as_tensor(idx["val"], device=data.device)])[0]
-        history.append({"epoch": ep, "train_loss": total / n, "val_acc": float((lg.argmax(1) == data.labels[idx["val"]]).mean())})
+        net = ema if use_ema else model                                # the network that is evaluated and kept
+        lg = predict(net, data.image[torch.as_tensor(idx["val"], device=data.device)])[0]
+        yv = data.labels[idx["val"]]
+        history.append({"epoch": ep, "train_loss": total / n, "val_acc": float((lg.argmax(1) == yv).mean())})
+        if best_mode:
+            f1 = float(f1_score(yv, lg.argmax(1), average="macro"))
+            vloss = float(F.cross_entropy(torch.from_numpy(lg), torch.from_numpy(yv).long()).item())
+            if f1 > best["f1"] or (f1 == best["f1"] and vloss < best["loss"]):
+                best = {"f1": f1, "loss": vloss, "epoch": ep, "wait": 0}
+                _save(net.state_dict(), out / "best.pt", torch.save)
+            else:
+                best["wait"] += 1
+            history[-1].update(val_macro_f1=f1, val_loss=vloss)
         _save({"epoch": ep, "recipe": R, "model": model.state_dict(), "ema": ema.state_dict(), "optimizer": opt.state_dict(),
-               "scheduler": sched.state_dict(), "sampler": sampler.rng.bit_generator.state, "rng": _rng_state(), "history": history},
-              ckpt, torch.save)
+               "scheduler": sched.state_dict(), "sampler": sampler.rng.bit_generator.state, "rng": _rng_state(), "history": history,
+               "best": best, **({"mixup": mix_rng.bit_generator.state} if mix_rng is not None else {})}, ckpt, torch.save)
         epoch_line(name, ep, R["epochs"], t0, first)
 
-    _save(ema.state_dict(), out / "model.pt", torch.save)
-    lg, ft = predict(ema, data.image)
-    _save({"slice_id": data.slice_id.astype(np.int32), "logits": lg, "features": ft, "fc_w": ema.head.fc.weight.float().cpu().numpy(),
-           "fc_b": ema.head.fc.bias.float().cpu().numpy()}, out / "predictions.npz", lambda o, f: np.savez_compressed(f, **o))
+    net = ema if use_ema else model
+    if best_mode:
+        net.load_state_dict(torch.load(out / "best.pt", map_location="cpu", weights_only=True))
+    _save(net.state_dict(), out / "model.pt", torch.save)
+    if roles is None:
+        lg, ft = predict(net, data.image)
+        roles = ("val", "cal", "test")
+    else:
+        keep = np.concatenate([idx[r] for r in roles])
+        lg = np.zeros((len(data.slice_id), net.head.fc.out_features), np.float32)
+        ft = np.zeros((len(data.slice_id), net.head.fc.in_features), np.float16)
+        lg[keep], ft[keep] = predict(net, data.image[torch.as_tensor(keep, device=data.device)])
+    _save({"slice_id": data.slice_id.astype(np.int32), "logits": lg, "features": ft, "fc_w": net.head.fc.weight.float().cpu().numpy(),
+           "fc_b": net.head.fc.bias.float().cpu().numpy()}, out / "predictions.npz", lambda o, f: np.savez_compressed(f, **o))
     res = {"split": data.split, "fold": fold, "seed": seed, "recipe": R, "history": history,
-           "slice_accuracy": {r: float((lg[idx[r]].argmax(1) == data.labels[idx[r]]).mean()) for r in ("val", "cal", "test")}}
+           **({"best_epoch": best["epoch"]} if best_mode else {}),
+           "slice_accuracy": {r: float((lg[idx[r]].argmax(1) == data.labels[idx[r]]).mean()) for r in roles}}
     _save(json.dumps(res, indent=1), out / "result.json", lambda o, f: f.write_text(o, encoding="utf-8"))
     ckpt.unlink(missing_ok=True)
+    (out / "best.pt").unlink(missing_ok=True)
     return res

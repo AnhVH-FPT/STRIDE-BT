@@ -13,7 +13,7 @@ from PIL import Image
 from scipy import ndimage
 
 from src.config import IMAGE_SIZE
-from src.paths import MAT_DIR, SLICES, SPLITS
+from src.paths import MAT_DIR, SPLITS, slices_file
 from src.utils.progress import Progress
 
 MARGIN, HEAD_THRESHOLD, MIN_COMPONENT = 8, 0.08, 0.005
@@ -42,8 +42,8 @@ def head_mask(norm: np.ndarray) -> np.ndarray:
     return ndimage.binary_fill_holes(keep)
 
 
-def process_slice(img: np.ndarray):
-    """Returns the 256 x 256 uint8 image and the crop box (y0, y1, x0, x1)."""
+def process_slice(img: np.ndarray, size: int = IMAGE_SIZE):
+    """Returns the size x size (256 x 256) uint8 image and the crop box (y0, y1, x0, x1)."""
     norm = normalize(img)
     ys, xs = np.nonzero(head_mask(norm))
     y0, y1 = max(ys.min() - MARGIN, 0), min(ys.max() + 1 + MARGIN, img.shape[0])
@@ -53,22 +53,23 @@ def process_slice(img: np.ndarray):
     sq = np.zeros((s, s), a.dtype)
     oy, ox = (s - a.shape[0]) // 2, (s - a.shape[1]) // 2
     sq[oy:oy + a.shape[0], ox:ox + a.shape[1]] = a
-    im = np.asarray(Image.fromarray(sq).resize((IMAGE_SIZE, IMAGE_SIZE), Image.BILINEAR), dtype=np.float32)
+    im = np.asarray(Image.fromarray(sq).resize((size, size), Image.BILINEAR), dtype=np.float32)
     return np.clip(im * 255 + 0.5, 0, 255).astype(np.uint8), (y0, y1, x0, x1)
 
 
-def build_cache():
+def build_cache(size: int = IMAGE_SIZE):
     """Preprocess all slices into data/processed/slices_256.npz (row order = data/splits/folds_5cv.csv)."""
     df = pd.read_csv(SPLITS / "folds_5cv.csv", dtype={"pid": str})
-    image, lost = np.zeros((len(df), IMAGE_SIZE, IMAGE_SIZE), np.uint8), 0
+    image, lost = np.zeros((len(df), size, size), np.uint8), 0
     bar = Progress(-(-len(df) // 500))
     for i, sid in enumerate(df.slice_id):
         img, tumor = read_mat(sid)
-        image[i], (y0, y1, x0, x1) = process_slice(img)
+        image[i], (y0, y1, x0, x1) = process_slice(img, size)
         lost += int(tumor.sum() - tumor[y0:y1, x0:x1].sum())
         if (i + 1) % 500 == 0 or i + 1 == len(df):
             bar.step(f"{i + 1} slices preprocessed")
     if lost:
         raise SystemExit(f"the head crop removed {lost} tumor pixels")
-    SLICES.parent.mkdir(parents=True, exist_ok=True)
-    np.savez_compressed(SLICES, image=image, slice_id=df.slice_id.values.astype(np.int32), label=(df.label.values - 1).astype(np.int8))
+    out = slices_file(size)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(out, image=image, slice_id=df.slice_id.values.astype(np.int32), label=(df.label.values - 1).astype(np.int8))

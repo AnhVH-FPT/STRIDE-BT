@@ -90,7 +90,7 @@ decision for every patient
 
 ## 3. Installation
 
-You need **Python 3.11 or later** (the study used 3.13). Training (step 2) and the image tests (steps 7 and 14) also need an NVIDIA GPU with CUDA. Everything else runs on the CPU.
+You need **Python 3.11 or later** (the study used 3.13). Training (steps 2, 21 and 22) and the image tests (steps 7, 14 and 23) also need an NVIDIA GPU with CUDA. Everything else runs on the CPU.
 
 **a) Get the code.** Use the green *Code* button on GitHub (*Download ZIP*), or `git clone` with the address shown there. Then open a terminal in the folder `STRIDE-BT`.
 
@@ -167,9 +167,23 @@ Run the scripts in the order of their numbers. **Every step can be stopped and s
 | 13 | `python scripts/13_download_external.py pitnet upenn hwang` | about 90 GB of disk space | three external datasets |
 | 14 | `python scripts/14_evaluate_external.py` | 13, GPU | test on the external datasets |
 
-**Short on time?** Steps 1, 2, 3, 10 and 11 are enough for the main result. Steps 13 and 14 are optional.
+**Extra analyses.** Steps 15 to 23 give the remaining tables of the paper (supplementary material and robustness checks). None of them is needed for the main result.
 
-Tables are written to `outputs/results/`, figures to `outputs/figures/`. Steps 6 to 14 (except 11 and 13) use four processes at the same time; change this with `--jobs 2` if your computer runs out of memory.
+| Step | Command | Needs | Result |
+|---|---|---|---|
+| 15 | `python scripts/15_wrong_patients.py` | 3 | which patients are accepted and wrong |
+| 16 | `python scripts/16_unseen_class.py` | 2d | a tumor class the networks have never seen |
+| 17 | `python scripts/17_cost.py` | 7 | expected cost against other deferral policies |
+| 18 | `python scripts/18_label_shift_details.py` | 8 | step 8 per class mixture, with other splits and safeguards |
+| 19 | `python scripts/19_sample_size_details.py` | 10, 2c | how robust the answer of step 10 is |
+| 20 | `python scripts/20_weight_intervals.py` | 3 | a stronger comparison method and paired tests |
+| 21 | `python scripts/21_kaggle.py` | 1, GPU, Kaggle data | the usual protocol on a public Kaggle collection |
+| 22 | `python scripts/22_model_selection.py` | 1, GPU | how the network and the training recipe were chosen |
+| 23 | `python scripts/23_external_variants.py` | 14, GPU | other preprocessing for the external datasets |
+
+**Short on time?** Steps 1, 2, 3, 10 and 11 are enough for the main result. Steps 13 to 23 are optional.
+
+Tables are written to `outputs/results/`, figures to `outputs/figures/`. Steps 6 to 20 (except 11, 13 and 16) use four processes at the same time; change this with `--jobs 2` if your computer runs out of memory.
 
 ### Step 1: prepare the data
 
@@ -180,6 +194,12 @@ python scripts/01_prepare_data.py
 Unzips the files, checks that they match the included patient folds, and turns every slice into a 256 x 256 image: intensities are rescaled, the empty border around the head is removed, and the image is resized. The tumor outline of the dataset is never shown to the network.
 
 *Output:* `data/raw/mat_files/`, `data/processed/slices_256.npz`
+
+Step 22 also needs the slices at 384 x 384 (one candidate of the model selection uses them):
+
+```bash
+python scripts/01_prepare_data.py --size 384
+```
 
 ### Step 2: train the networks
 
@@ -195,13 +215,22 @@ Then the main experiment:
 python scripts/02_train.py --split patient
 ```
 
-Two more sets of networks are needed for steps 5 and 12:
+Two more sets of networks are needed for steps 5 and 12 (and 19):
 
 ```bash
 # 2b: for step 5
 python scripts/02_train.py --split slice --seeds 0 1 2
-# 2c: for step 12
+# 2c: for steps 12 and 19
 python scripts/02_train.py --split root --seeds 0 1 2
+```
+
+Step 16 needs three more sets, each trained without one tumor class (75 runs in total):
+
+```bash
+# 2d: for step 16
+python scripts/02_train.py --without 0
+python scripts/02_train.py --without 1
+python scripts/02_train.py --without 2
 ```
 
 | `--split` | Division of the data | Training runs |
@@ -209,8 +238,9 @@ python scripts/02_train.py --split root --seeds 0 1 2
 | `patient` | no patient is in both training and test (**main experiment**) | 5 folds x 5 seeds = 25 |
 | `slice` | slices are divided at random, so slices of one patient are in both training and test; only for comparison | 5 x 3 = 15 |
 | `root` | like `patient`, and related patient IDs stay together | 5 x 3 = 15 |
+| `--without C` | like `patient`, but class C (0 meningioma, 1 glioma, 2 pituitary) is removed from train, val and cal; its patients stay in the test folds | 5 x 5 = 25 per class |
 
-All 55 networks are ImageNet-pretrained ResNet-50 models with the same settings (`src/config.py`). The pretrained weights are downloaded automatically the first time.
+All these networks are ImageNet-pretrained ResNet-50 models with the same settings (`src/config.py`). The pretrained weights are downloaded automatically the first time.
 
 *Output of each run:* `outputs/runs/<split>/fold<k>_seed<s>/` with `model.pt` (weights), `predictions.npz` (predictions for all slices) and `result.json` (settings and accuracy)
 
@@ -311,6 +341,8 @@ python scripts/10_sample_size.py --parts main --repetitions 220
 |---|---|---|---|---|---|---|---|
 | Patients accepted | 0 % | 5 % | 24 % | 49 % | 58 % | 70 % | 76 % |
 
+The script also saves every repetition (`outputs/results/sample_size_runs.parquet`); steps 19 and 20 read it. Run both parts (the default) before step 19.
+
 To accept at least half of the patients, about **800** calibration patients are needed. This number is uncertain (95 % bootstrap interval: 400 to more than 1,600), because only 11 of the 233 patients are classified wrongly. Treat it as a planning value and not as a proof.
 
 More patients do **not** repair a rule that ignores label shift: in the most difficult class mixture, the unweighted rule breaks the 2 % target in 18 % of the repetitions with 187 patients, and in 99 % with 1,600.
@@ -347,6 +379,124 @@ python scripts/14_evaluate_external.py
 Please check the license of each dataset before you use it. To test the download first, add `--limit 2` (for `pitnet` and `upenn`).
 
 *Expected:* the networks fail on these images. Only 46 % (`hwang`), 46 % (`pitnet`) and 32 % (`upenn`) of the patients get the right label. This is an important negative result: the certificate does **not** cover images from other scanners. The script shows how far the flag and the batch gate help in this situation.
+
+### Step 15: who is accepted and wrong?
+
+```bash
+python scripts/15_wrong_patients.py
+```
+
+Repeats 100 random divisions without shift and follows every patient: how often it is accepted, deferred or flagged. Patients are then grouped (for example "accepted and wrong", "always routed to a reader") and described by confidence, density and number of slices.
+
+*Expected:* only 2 of the 233 patients are ever accepted while wrong.
+
+*Output:* `outputs/results/wrong_patients.csv` (one row per patient), `wrong_patients_profile.csv` (one row per group)
+
+### Step 16: a tumor class the networks have never seen
+
+```bash
+python scripts/16_unseen_class.py
+```
+
+Needs the networks of 2d. For each left-out class, the patients of that class play the role of a new disease. The script measures how well the confidence, the density and both together separate them from the known classes (AUROC, DeLong test with Holm correction) and how many of them are flagged or deferred.
+
+*Expected AUROC of the combined score:* 0.83 (meningioma left out), 0.90 (glioma), 0.85 (pituitary). The criterion set before the analysis is met for 1 of the 3 classes.
+
+*Output:* `outputs/results/unseen_class.csv`, `unseen_class.json`
+
+### Step 17: what does deferral cost?
+
+```bash
+python scripts/17_cost.py
+```
+
+Gives every decision a cost (accepted and wrong = 1; deferred = 0.05 + the error rate of the reader) and compares the order in which STRIDE-BT defers patients with other policies at the same reading budget: entropy of the ensemble, entropy of one network, a confidence-density rule inspired by CoDoC, and learning to defer. Five cost settings, four reader accuracies and four budgets are evaluated, without shift and under the acquisition shifts of step 7.
+
+*Expected:* the CoDoC-style rule is never cheaper than STRIDE-BT (0 of 320 cells); the entropy of one network is cheaper in all 320, the ensemble entropy in 113 and learning to defer in 38.
+
+*Output:* `outputs/results/cost.csv`, `cost_relative.csv`
+
+### Step 18: step 8 in more detail
+
+```bash
+python scripts/18_label_shift_details.py
+```
+
+Part `vectors` reports every one of the 21 class mixtures of step 8 separately, with a Wilson interval, and pooled with a cluster-bootstrap interval. Part `sensitivity` evaluates the same batches with another calibration split (related patient IDs never on both sides), without flag and gate, and with the risk measured on all 233 patients. It also counts batches that contain a relative of a calibration patient.
+
+*Expected for the proposed rule at `alpha` = 0.05:* over all 21 mixtures, violation 2.4 % and automation 37.2 %; over the 8 difficult mixtures (accepting every patient would break the target), violation 6.3 % (95 % interval 3.4 to 9.5 %) and automation 36.2 %.
+
+*Output:* `outputs/results/label_shift_per_vector.csv`, `label_shift_pooled.csv`, `label_shift_sensitivity_*.csv`, `label_shift_details.json`
+
+### Step 19: how robust is the answer of step 10?
+
+```bash
+python scripts/19_sample_size_details.py
+```
+
+Four parts: the Monte Carlo precision of every number of step 10; step 10 again with other patient scores (three seeds only, and the networks of 2c); a closed-form planning curve of the test, compared with the simulation; and step 10 with batches that share no patient group with the calibration patients. The bootstrap of the last part is slow; `--bootstrap 50` gives a first impression.
+
+*Expected (target 2 %, batches of 100):* about 800 patients with the scores of step 3, 600 with three seeds only, and more than 1,600 with the networks of 2c (12 instead of 11 wrong patients). Without any accepted wrong patient the test needs 299 calibration patients when the largest class weight is 2. Batches without a relative of a calibration patient can be drawn for every repetition only up to 400 patients, so the 800 cannot be checked that way.
+
+*Output:* `outputs/results/sample_size_precision.csv`, `sample_size_scores.csv`, `sample_size_frontier*.csv`, `sample_size_disjoint*.csv`
+
+### Step 20: a stronger comparison method
+
+```bash
+python scripts/20_weight_intervals.py
+```
+
+The class-weight intervals of Si et al. ignore that the true weights must add up to one when weighted by the calibration shares. This step adds that condition (`interval_normalized`), runs it in the settings of steps 8, 9 and 10, and compares the proposed rule with every comparison method on the same draws (McNemar test for violations, Wilcoxon test for automation, Holm correction).
+
+*Expected:* under the label shift of step 8 at `alpha` = 0.05, the stronger intervals accept 26.9 % of the patients (the published intervals 8.8 %, the proposed rule 37.2 %). In the sample-size simulation they reach the 50 % mark at 800 patients, like the proposed rule (published intervals: 1,200 and 1,600).
+
+Steps 18 and 20 count a batch as a violation only when its risk is larger than `alpha` (with a tolerance of 10^-12 for rounding). For the rules without a guarantee (unweighted, em, known class shares) at `alpha` = 0.02, a risk of exactly 2 of 100 patients can then fall on either side; this changes their violation rates in the third decimal, not the conclusions.
+
+*Output:* `outputs/results/weight_intervals_*.parquet`, `weight_intervals_summary.csv`, `paired_tests.csv`
+
+### Step 21: the usual protocol on a Kaggle collection
+
+Many papers report about 96 to 99 % accuracy on the Kaggle collection "Brain Tumor MRI Dataset" of M. Nickparvar (four classes, including "no tumor"). This step repeats that protocol with our recipe and then checks how many test images repeat a training patient.
+
+1. Download the collection from Kaggle (an account is needed) and unzip it so that `data/raw/kaggle_nickparvar/Training/` and `data/raw/kaggle_nickparvar/Testing/` exist.
+2. Run:
+
+```bash
+python scripts/21_kaggle.py
+```
+
+It has three parts (`--parts prepare train evaluate`): preprocessing and the search for repeated images, training of five networks (seeds 0 to 4, GPU), and the evaluation.
+
+*Expected:* about 96 % accuracy on the whole Testing folder, but only about 58 % on the images that share no patient and no near-copy with the training images. Most of the collection is made of flipped Figshare slices, so it is not an external test.
+
+*Output:* `data/processed/kaggle_256.npz`, `kaggle_index.csv`, `outputs/runs/kaggle/`, `outputs/results/kaggle.csv`, `kaggle.json`
+
+### Step 22: how the network was chosen
+
+```bash
+python scripts/01_prepare_data.py --size 384
+python scripts/22_model_selection.py
+```
+
+Trains every candidate of the model selection: ResNet-50 with eight training recipes (R0 to R7, explained at the top of the script), ConvNeXt-T and EfficientNet-B0, at 256 or 384 pixels. They are scored on the calibration split only; no test prediction is made. The rule fixed before the search: candidates within 0.005 of the best macro-F1 are tied, and the cheapest of them is chosen. This step needs about 140 training runs. Use `--candidates RN50-R3-256 RN50-R0-256` for a part of them, and `--score-only` to score finished runs.
+
+*Expected:* five candidates are tied; the cheapest is ResNet-50 with recipe R3 at 256 pixels, the recipe of all other steps (`src/config.py`).
+
+*Output:* `outputs/runs/selection/`, `outputs/results/model_selection.csv`, `model_selection.json`
+
+### Step 23: other preprocessing for the external datasets
+
+```bash
+python scripts/23_external_variants.py
+```
+
+Six variants of the external slices of step 14, all without new training: intensity harmonization to the Figshare images (b1), skull stripping with SynthStrip (b2), batch-normalization statistics estimated again on each cohort (b3), slices chosen without the tumor mask (c1), 6-mm thick slices (c2) and the head scaled like the Figshare head (c3).
+
+Variant b2 needs the SynthStrip network. Copy `mri_synthstrip` (the Python script of the FreeSurfer SynthStrip release) as `mri_synthstrip.py`, together with the weights `synthstrip.1.pt`, into one folder, by default `~/.synthstrip` (option `--synthstrip`). Leave it out with `--variants b1 b3 c1 c2 c3`.
+
+*Expected:* no variant repairs the external results. Balanced recall goes from 0.41 (as acquired) to between 0.12 and 0.58; the cohort and the class cannot be separated, so these numbers describe and do not prove.
+
+*Output:* `data/processed/external_256_<variant>.npz`, `outputs/scores/external_<variant>_patients.parquet`, `outputs/results/external_variants.csv`, `external_variants.json`
 
 ## 6. Use it with your own classifier
 
@@ -406,7 +556,8 @@ STRIDE-BT/
       risk_test.py           which threshold has a certified risk
     data/                  reading, preprocessing, splits, augmentation, external datasets
     training/              network and training loop
-    evaluation/            patient tables, simulated shifts, comparison and simulation tools
+    evaluation/            patient tables, simulated shifts, comparison and simulation tools,
+                           sample-size planning (planning.py), stored predictions (tables.py)
     utils/                 random seed, progress bar, parallel blocks
   data/
     splits/                included: who is in training, validation, calibration and test
@@ -441,6 +592,9 @@ To store data or results on another disk, set the environment variable `STRIDE_D
 | `No threshold can be certified` / everybody is deferred | This is a valid result: there are too few calibration patients for this `alpha`. Use more patients or a larger `alpha`. |
 | `... checkpoint.pt was made with another recipe` | You changed `src/config.py` during a run. Undo the change or delete this file. |
 | `No module named 'src'` | Start the command in the main folder of the repository. |
+| `Put the Kaggle images into ...` (step 21) | Download the collection from Kaggle and unzip it into `data/raw/kaggle_nickparvar/` (see step 21). |
+| `b2 needs mri_synthstrip.py and synthstrip.1.pt ...` (step 23) | Copy the two SynthStrip files into `~/.synthstrip` (see step 23), or leave b2 out with `--variants b1 b3 c1 c2 c3`. |
+| `Run scripts/01_prepare_data.py first (with --size 384)` (step 22) | Run `python scripts/01_prepare_data.py --size 384`. |
 | My numbers differ slightly | New trainings on another system give slightly different networks, so small differences are normal. From the same trained networks, steps 3 to 12 give the same numbers. |
 
 ## Limits
@@ -459,6 +613,7 @@ To store data or results on another disk, set the environment variable `STRIDE_D
 - S. Bakas et al., UPenn-GBM, *Scientific Data*, 2022, [10.1038/s41597-022-01560-7](https://doi.org/10.1038/s41597-022-01560-7)
 - Pandit et al., pituitary tumor MRI, *Scientific Data*, 2025, [10.1038/s41597-024-04218-8](https://doi.org/10.1038/s41597-024-04218-8)
 - Hwang et al., meningioma MRI, *Journal of Imaging*, 2022. Dataset: [10.5281/zenodo.5945963](https://doi.org/10.5281/zenodo.5945963)
+- M. Nickparvar, "Brain Tumor MRI Dataset," Kaggle (step 21 only)
 
 **Methods that the code builds on**
 
@@ -469,5 +624,9 @@ To store data or results on another disk, set the environment variable `STRIDE_D
 - Temperature scaling: Guo et al., *ICML*, 2017
 - Feature density: Mukhoti et al., *CVPR*, 2023
 - MC-Dropout: Gal and Ghahramani, *ICML*, 2016
+- DeLong test: DeLong et al., *Biometrics*, 1988
+- CoDoC (deferral to clinicians): Dvijotham et al., *Nature Medicine*, 2023; learning to defer: Mozannar and Sontag, *ICML*, 2020
+- SynthStrip skull stripping: Hoopes et al., *NeuroImage*, 2022
+- Adaptive batch normalization: Li et al., *Pattern Recognition*, 2018
 
 **Citation.** The paper is in preparation; the reference will be added here after publication. If you use the data, please cite Cheng et al. (2015).

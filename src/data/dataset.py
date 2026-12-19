@@ -3,19 +3,26 @@ import numpy as np
 import pandas as pd
 import torch
 
+from src.config import IMAGE_SIZE
 from src.data.splits import load_split
-from src.paths import SLICES
+from src.paths import slices_file
 
 
 class SliceData:
-    """All slices of one split ("patient", "slice" or "root")."""
+    """All slices of one split ("patient", "slice" or "root").
 
-    def __init__(self, split: str = "patient", device: str = "cuda"):
-        if not SLICES.exists():
-            raise SystemExit("Run scripts/01_prepare_data.py first")
-        z = np.load(SLICES)
+    exclude_class: this class is removed from train, val and cal and stays only in the test folds, so the network never
+    sees it before testing (unseen-class experiment). The runs are then stored as split "without<class>"."""
+
+    def __init__(self, split: str = "patient", device: str = "cuda", exclude_class: int | None = None, size: int = IMAGE_SIZE):
+        f = slices_file(size)
+        if not f.exists():
+            raise SystemExit("Run scripts/01_prepare_data.py first" + ("" if size == IMAGE_SIZE else f" (with --size {size})"))
+        z = np.load(f)
         self.split, self.meta, self.device = split, load_split(split), torch.device(device)
         assert (z["slice_id"] == self.meta.slice_id.values).all() and (z["label"] == self.meta.label.values).all()
+        if exclude_class is not None:
+            self.split, self.meta = f"without{exclude_class}", without_class(self.meta, exclude_class)
         self.image = torch.from_numpy(z["image"]).to(self.device)
         self.labels = self.meta.label.values
         self.label = torch.from_numpy(self.labels).long().to(self.device)
@@ -28,6 +35,14 @@ class SliceData:
         """Images [B, 1, 256, 256] in [0, 1] and labels [B]."""
         i = torch.as_tensor(np.asarray(idx), device=self.device)
         return self.image[i].unsqueeze(1).float().div_(255.0), self.label[i]
+
+
+def without_class(meta: pd.DataFrame, c: int) -> pd.DataFrame:
+    """Roles of the unseen-class experiment: class c becomes "excluded" in train / val / cal of every fold."""
+    meta = meta.copy()
+    for col in [x for x in meta.columns if x.startswith("role_f")]:
+        meta.loc[(meta.label.values == c) & meta[col].isin(["train", "val", "cal"]).values, col] = "excluded"
+    return meta
 
 
 class BalancedSampler:

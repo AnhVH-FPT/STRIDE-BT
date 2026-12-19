@@ -7,7 +7,8 @@ class shares differ.
   em_priors        point estimate: EM [Saerens et al., Neural Comput. 2002] on probabilities calibrated by bias-corrected
                    temperature scaling [Alexandari et al., ICML 2020]. No finite-sample guarantee.
   prior_polytope   proposed: a set that contains the true class shares with probability >= 1 - delta_pred - delta_confusion
-  weight_upper     comparison method: class-weight intervals of [Si et al., PAC Prediction Sets Under Label Shift, ICLR 2024]
+  weight_interval  comparison method: class-weight intervals of [Si et al., PAC Prediction Sets Under Label Shift, ICLR 2024]
+                   (weight_upper: their upper ends)
 """
 from itertools import combinations
 
@@ -94,9 +95,10 @@ def simplex_grid(step: float) -> np.ndarray:
     return np.clip(np.array([(a, c, 1 - a - c) for a in g for c in g if a + c <= 1 + 1e-9]), 0, 1)
 
 
-def weight_upper(cal_pred, cal_y, batch_pred, level: float):
-    """Upper ends of the class-weight intervals: exact binomial intervals for the joint confusion matrix and the batch
-    shares, then Gaussian elimination with interval arithmetic. None if the elimination breaks down."""
+def weight_interval(cal_pred, cal_y, batch_pred, level: float):
+    """Class-weight intervals: exact binomial intervals for the joint confusion matrix and the batch shares, then
+    Gaussian elimination with interval arithmetic. Returns ((lower, upper), "ok"), or (None, "pivot") if a pivot interval
+    reaches zero, or (None, "empty") if an interval is empty."""
     conf = np.zeros((K, K))
     np.add.at(conf, (np.asarray(cal_pred), np.asarray(cal_y)), 1)
     L, U = clopper_pearson(conf, np.full((K, K), len(cal_y)), level)
@@ -104,13 +106,13 @@ def weight_upper(cal_pred, cal_y, batch_pred, level: float):
     L, U = np.column_stack([L, ql]), np.column_stack([U, qu])
     for k in range(K - 1):
         if L[k, k] <= 0:
-            return None
+            return None, "pivot"
         for i in range(k + 1, K):
             for j in range(k + 1, K + 1):
                 p = [a * b / c for a in (L[i, k], U[i, k]) for b in (L[k, j], U[k, j]) for c in (L[k, k], U[k, k])]
                 L[i, j], U[i, j] = L[i, j] - max(p), U[i, j] - min(p)
     if min(L[k, k] for k in range(K)) <= 0:
-        return None
+        return None, "pivot"
     lo, hi = np.zeros(K), np.zeros(K)
     for i in range(K - 1, -1, -1):
         s_lo = s_hi = 0.0
@@ -121,5 +123,11 @@ def weight_upper(cal_pred, cal_y, batch_pred, level: float):
         lo[i] = max(0.0, min(n_lo / L[i, i], n_lo / U[i, i]))
         hi[i] = max(n_hi / L[i, i], n_hi / U[i, i])
         if hi[i] < lo[i]:
-            return None
-    return hi
+            return None, "empty"
+    return (lo, hi), "ok"
+
+
+def weight_upper(cal_pred, cal_y, batch_pred, level: float):
+    """Upper ends of the class-weight intervals (weight_interval); None if the elimination breaks down."""
+    w = weight_interval(cal_pred, cal_y, batch_pred, level)[0]
+    return None if w is None else w[1]

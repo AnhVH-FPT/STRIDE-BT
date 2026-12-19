@@ -1,7 +1,28 @@
-"""model.py - ImageNet ResNet-50 with global average pooling, dropout and one linear layer."""
+"""model.py - ImageNet backbone with global average pooling, dropout and one linear layer.
+
+Every model of the study is a ResNet-50; ConvNeXt-T and EfficientNet-B0 are only candidates of the model selection
+(22_model_selection.py)."""
 import torch
 import torch.nn as nn
 from torchvision import models
+from torchvision.models.convnext import LayerNorm2d
+
+GMAC_224 = {"resnet50": 4.09, "convnext_tiny": 4.46, "efficientnet_b0": 0.39}     # torchvision model cards
+
+
+def backbone(name: str, pretrained: bool):
+    """Feature layers and their number of output channels."""
+    w = "DEFAULT" if pretrained else None
+    if name == "resnet50":
+        return nn.Sequential(*list(models.resnet50(weights=w).children())[:-2]), 2048
+    if name == "convnext_tiny":
+        m = models.convnext_tiny(weights=w)
+        norm = LayerNorm2d(768, eps=1e-6)
+        norm.load_state_dict(m.classifier[0].state_dict())          # keep the pretrained final normalization
+        return nn.Sequential(m.features, norm), 768
+    if name == "efficientnet_b0":
+        return models.efficientnet_b0(weights=w).features, 1280
+    raise ValueError(f"unknown backbone {name}")
 
 
 class LinearHead(nn.Module):
@@ -17,11 +38,10 @@ class LinearHead(nn.Module):
 class Classifier(nn.Module):
     """Input: one-channel slice in [0, 1]. Output: logits, and the pooled 2048-d features if return_features."""
 
-    def __init__(self, n_classes: int = 3, dropout: float = 0.2, pretrained: bool = True):
+    def __init__(self, n_classes: int = 3, dropout: float = 0.2, pretrained: bool = True, name: str = "resnet50"):
         super().__init__()
-        net = models.resnet50(weights="DEFAULT" if pretrained else None)
-        self.features = nn.Sequential(*list(net.children())[:-2])
-        self.head = LinearHead(2048, n_classes, dropout)
+        self.features, channels = backbone(name, pretrained)
+        self.head = LinearHead(channels, n_classes, dropout)
         self.register_buffer("mean", torch.tensor((0.485, 0.456, 0.406)).view(1, 3, 1, 1))
         self.register_buffer("std", torch.tensor((0.229, 0.224, 0.225)).view(1, 3, 1, 1))
 

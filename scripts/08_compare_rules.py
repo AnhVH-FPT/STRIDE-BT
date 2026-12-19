@@ -25,22 +25,15 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import numpy as np  # noqa: E402
-import pandas as pd  # noqa: E402
 
 from src.certificate.risk_test import TAUS, certify, hb_pvalue, lowest_certified  # noqa: E402
 from src.certificate.stride import P, RULES, gate_fires, thresholds  # noqa: E402
 from src.config import ALPHAS, BATCH, DELTA, N_RESAMPLES  # noqa: E402
-from src.evaluation.patients import patient_table  # noqa: E402
 from src.evaluation.rules import divide, evaluate, record, summarize  # noqa: E402
 from src.evaluation.shifts import PRIORS, sample_batch  # noqa: E402
-from src.paths import RESULTS, SCORES  # noqa: E402
+from src.evaluation.tables import load_tables  # noqa: E402
+from src.paths import RESULTS  # noqa: E402
 from src.utils.blocks import clear_blocks, run_blocks  # noqa: E402
-
-
-def with_entropy(t):
-    """Confidence = 1 - normalized entropy of the ensemble."""
-    p = np.clip(t[P].values, 1e-12, 1)
-    return t.assign(conf=1 + (p * np.log(p)).sum(1) / np.log(3))
 
 
 def singletons(t, tau):
@@ -51,27 +44,6 @@ def singleton_threshold(cal, alpha):
     risk = np.array([(singletons(cal, t) & (cal.wrong.values == 1)).mean() for t in TAUS[:-1]])
     tau = lowest_certified(hb_pvalue(risk, len(cal), alpha) <= DELTA, TAUS[:-1])
     return tau
-
-
-def load_tables():
-    """score name -> {image version -> patient table}; all tables have the patients in the same order."""
-    f = SCORES / "shifted_patients.parquet"
-    if not f.exists():
-        raise SystemExit("Run scripts/07_acquisition_shift.py first")
-    S, clean = pd.read_parquet(f), patient_table()
-    acc = S[S.model == "ensemble"].groupby(["kind", "level"], sort=False).wrong.mean().map(lambda w: 1 - w)
-    base, cells = 1 - clean.wrong.mean(), []
-    for drop in (5, 15, 30):
-        cells.append(min((c for c in acc.index if c not in cells), key=lambda c: abs(100 * (base - acc[c]) - drop)))
-    print("acquisition settings: " + ", ".join(f"{k} level {v}" for k, v in cells), flush=True)
-
-    def versions(model, t):
-        return {"clean": t, **{f"{k} level {v}": S[(S.model == model) & (S.kind == k) & (S.level == v)].reset_index(drop=True) for k, v in cells}}
-    ens = versions("ensemble", clean)
-    tabs = {"ensemble": ens, "entropy": {k: with_entropy(t) for k, t in ens.items()}, "single": versions("single", patient_table((0,))),
-            "mc_dropout": {"clean": patient_table((0,), dropout=True)}}
-    assert all((t.pid.values == clean.pid.values).all() for v in tabs.values() for t in v.values())
-    return tabs
 
 
 def one(r, tabs):
