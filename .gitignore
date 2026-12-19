@@ -14,5 +14,4 @@ HANDOFF.md
 # Python
 __pycache__/
 *.pyc
-.pytest_cache/
 .venv/

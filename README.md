@@ -121,10 +121,9 @@ python -m pip install -r requirements.txt
 
 ```bash
 python -c "import torch; print('GPU found:', torch.cuda.is_available())"
-python -m pytest tests
 ```
 
-The first command should print `GPU found: True`, the second one `8 passed`.
+It should print `GPU found: True`.
 
 ## 4. Get the data
 
@@ -413,7 +412,6 @@ STRIDE-BT/
     splits/                included: who is in training, validation, calibration and test
     raw/                   you put the downloads here
     processed/             created by step 1
-  tests/                   tests of the certificate on made-up numbers
   outputs/                 created by the scripts
 ```
 
